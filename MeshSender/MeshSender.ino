@@ -13,22 +13,12 @@
   #define RECV_CB_ARGS  const uint8_t* /*mac*/, const uint8_t* data, int len
 #endif
 
-// ====== PACKET ======
-#define MAX_DATA_LEN 128
-
-typedef struct __attribute__((packed)) {
-  uint8_t  id;                // originator id (emitter id)
-  uint32_t counter;           // ping number from the emitter
-  uint16_t length;            // payload length
-  char     data[MAX_DATA_LEN];// payload (empty for test)
-} struct_message;
-
 // ====== LED (active-low friendly for ESP32-C3) ======
 #ifndef LED_PIN
 #define LED_PIN 8                 // built-in LED on many ESP32-C3 boards
 #endif
 #ifndef LED_ACTIVE_LOW
-#define LED_ACTIVE_LOW 1          // C3 onboard LEDs are usually active-low
+#define LED_ACTIVE_LOW 1          // C3 onboard LEDs are usually active-low (LOW=ON)
 #endif
 
 static inline void ledInit() {
@@ -36,60 +26,76 @@ static inline void ledInit() {
   // ensure LED is OFF at boot
   digitalWrite(LED_PIN, LED_ACTIVE_LOW ? HIGH : LOW);
 }
-
 static inline void ledWrite(bool on) {
   digitalWrite(LED_PIN, LED_ACTIVE_LOW ? (on ? LOW : HIGH) : (on ? HIGH : LOW));
 }
-
 static inline void blink(uint16_t ms = 50) {
   ledWrite(true);
   delay(ms);
   ledWrite(false);
 }
 
-// ====== Broadcast peer helper ======
+// ====== ESP-NOW broadcast helper ======
 uint8_t kBroadcastAddr[] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};
-
-bool addBroadcastPeer() {
+static bool addBroadcastPeer() {
   esp_now_peer_info_t peer{};
   memcpy(peer.peer_addr, kBroadcastAddr, 6);
-  peer.channel = 0;     // stay on current channel
+  peer.channel = 0;
   peer.encrypt = false;
   if (esp_now_is_peer_exist(kBroadcastAddr)) return true;
   return esp_now_add_peer(&peer) == ESP_OK;
 }
 
-// ====== Duplicate suppression (ring buffer) ======
-struct SeenKey { uint8_t id; uint32_t counter; };
-#define SEEN_CAPACITY 64
+// ====== Package definition (fits in 1 ESP-NOW frame) ======
+#define MAX_DATA_LEN 232  // 250 - 16(UUID) - 2(length)
 
-SeenKey seen[SEEN_CAPACITY];
-uint16_t seenCount = 0;
-uint16_t seenHead  = 0;
+typedef struct __attribute__((packed)) {
+  uint32_t uuid[4];          // 128-bit UUID (random)
+  uint16_t length;           // bytes used in data[]
+  char     data[MAX_DATA_LEN];
+} struct_package;
 
-bool seen_contains(uint8_t id, uint32_t counter) {
-  for (uint16_t i = 0; i < seenCount; ++i) {
-    uint16_t idx = (seenHead + SEEN_CAPACITY - 1 - i + SEEN_CAPACITY) % SEEN_CAPACITY;
-    if (seen[idx].id == id && seen[idx].counter == counter) return true;
+// ====== UUID helpers ======
+static inline void uuid_random(uint32_t out[4]) {
+  // Call after WiFi.mode(WIFI_STA) so RNG is fully available
+  out[0] = esp_random();
+  out[1] = esp_random();
+  out[2] = esp_random();
+  out[3] = esp_random();
+}
+static inline bool uuid_equal(const uint32_t a[4], const uint32_t b[4]) {
+  return (a[0]==b[0]) && (a[1]==b[1]) && (a[2]==b[2]) && (a[3]==b[3]);
+}
+
+// ====== Duplicate suppression: FIFO of 64 UUIDs ======
+#define UUID_CACHE_CAP 64
+struct UuidCache {
+  uint32_t ids[UUID_CACHE_CAP][4];
+  uint16_t count = 0;
+  uint16_t head  = 0; // next insert index
+} cache;
+
+static inline bool cache_contains(const uint32_t uuid[4]) {
+  // Reverse scan (newest first); tiny and fine for 64 entries
+  for (uint16_t i = 0; i < cache.count; ++i) {
+    uint16_t idx = (cache.head + UUID_CACHE_CAP - 1 - i) % UUID_CACHE_CAP;
+    if (uuid_equal(cache.ids[idx], uuid)) return true;
   }
   return false;
 }
-
-void seen_insert(uint8_t id, uint32_t counter) {
-  seen[seenHead] = {id, counter};
-  seenHead = (seenHead + 1) % SEEN_CAPACITY;
-  if (seenCount < SEEN_CAPACITY) seenCount++;
+static inline void cache_insert(const uint32_t uuid[4]) {
+  memcpy(cache.ids[cache.head], uuid, sizeof(uint32_t) * 4);
+  cache.head = (cache.head + 1) % UUID_CACHE_CAP;
+  if (cache.count < UUID_CACHE_CAP) cache.count++;
 }
-// === Paste the COMMON BLOCK above this line ===
 
-struct_message outMsg;
-uint32_t counter = 0;
-const uint8_t ORIGIN_ID = 1;
+// === SENDER ONLY BLOCK ===
+
+struct_package outPkg;
+constexpr uint16_t SEND_INTERVAL_MS = 1000;
 
 void onSent(SEND_CB_ARGS) {
-  Serial.printf("Emitter: sent #%lu -> %s\n",
-                outMsg.counter,
-                status == ESP_NOW_SEND_SUCCESS ? "OK" : "Fail");
+  Serial.println(status == ESP_NOW_SEND_SUCCESS ? "Sender: OK" : "Sender: FAIL");
 }
 
 void setup() {
@@ -97,59 +103,34 @@ void setup() {
   ledInit();
 
   WiFi.mode(WIFI_STA);
-  // Optional long-range (enable on ALL nodes if used)
+  // Optional LR mode (enable on ALL nodes if used)
   esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_LR);
 
   if (esp_now_init() != ESP_OK) {
     Serial.println("ESP-NOW init failed!");
     while (true) delay(1000);
   }
-
   esp_now_register_send_cb(onSent);
   addBroadcastPeer();
 
-  const char payload[] = "reboot";     // 6 characters, no terminator counted
-  outMsg.id = ORIGIN_ID;
-  outMsg.length = (uint16_t)(sizeof(payload) - 1);
-  memcpy(outMsg.data, payload, outMsg.length);
-
-  randomSeed((uint32_t)esp_timer_get_time());
-}
-
-
-void make_reboot_msg(void) {
-    // Zero everything (handy for padding / unused bytes)
-    memset(&outMsg, 0, sizeof(outMsg));
-
-    outMsg.id      = 1;
-    outMsg.counter = counter++;
-
-    const char payload[] = "reboot";     // 6 characters, no terminator counted
-    outMsg.length = (uint16_t)(sizeof(payload) - 1);
-    
-    // Copy payload (truncate if MAX_DATA_LEN < 6)
-    size_t to_copy = outMsg.length;
-    if (to_copy > MAX_DATA_LEN) {
-        to_copy   = MAX_DATA_LEN;
-        outMsg.length = (uint16_t)MAX_DATA_LEN;
-    }
-    memcpy(outMsg.data, payload, to_copy);
-
-    // Optional: null-terminate if there's room (doesn't affect length)
-    if (to_copy < MAX_DATA_LEN) {
-        outMsg.data[to_copy] = '\0';
-    }
+  // Constant payload for the example
+  const char* msg = "reboot";
+  outPkg.length = strlen(msg);                  // 6
+  memcpy(outPkg.data, msg, outPkg.length);      // no '\0' required
 }
 
 void loop() {
-  outMsg.counter = counter++;
+  // New UUID for every message
+  uuid_random(outPkg.uuid);
 
+  // Send
   esp_err_t err = esp_now_send(kBroadcastAddr,
-                               reinterpret_cast<const uint8_t*>(&outMsg),
-                               sizeof(outMsg));
+                               reinterpret_cast<const uint8_t*>(&outPkg),
+                               sizeof(outPkg));
   if (err != ESP_OK) {
-    Serial.printf("Emitter: send error %d\n", err);
+    Serial.printf("Sender: send error %d\n", err);
   }
-  blink(30); // blink on send
-  delay(1000);
+  blink(30);
+  delay(SEND_INTERVAL_MS);
 }
+
